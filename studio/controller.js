@@ -9,14 +9,6 @@ import { MainThreadLoad } from "../timing/load.js";
 import { BrowserObserver } from "../timing/observer.js";
 import { PresentationWatch } from "../timing/presentation.js";
 
-function timerClock(window) {
-  return {
-    now: () => window.performance.now(),
-    wait: (callback, delay) => window.setTimeout(callback, delay),
-    cancel: token => window.clearTimeout(token)
-  };
-}
-
 export class StudioController {
   constructor(window, stories) {
     this.window = window;
@@ -32,7 +24,7 @@ export class StudioController {
       this.ledger.browser(entry);
       this.emit({ type: "observation" });
     });
-    this.replay = new EditReplay(timerClock(window), this.desk, replay => {
+    this.replay = new EditReplay(this.driver, this.desk, replay => {
       this.mark("replay", replay.at, { replay });
     });
     this.load = new MainThreadLoad(window, (type, at, value) => this.mark(type, at, value));

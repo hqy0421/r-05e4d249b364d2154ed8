@@ -286,20 +286,134 @@ test("Page checkpoint is cancelled when a new edition mounts", () => {
   assert.equal(reports[1].info.revision, 2);
 });
 
-test("Replay stops using its run identity and does not apply remaining commands", () => {
-  const desk = new EditDesk([story()]);
-  const callbacks = [];
+test("Replay applies at most one due group per scheduled frame", () => {
+  const desk = new EditDesk([story(), story("b")]);
+  const clock = new ManualClock();
+  const driver = new FrameDriver(clock);
   const reports = [];
-  const clock = { now: () => 100, wait: callback => { callbacks.push(callback); return callbacks.length; }, cancel: () => {} };
-  const replay = new EditReplay(clock, desk, event => reports.push(event));
+  const replay = new EditReplay(driver, desk, event => reports.push(event));
   const script = makeScript("Sequence", "edits", [
-    { at: 0, story: "a", kind: "append", value: " First." },
-    { at: 20, story: "a", kind: "append", value: " Second." }
+    { at: 0, story: "b", kind: "select" },
+    { at: 0, story: "b", kind: "append", value: " One." },
+    { at: 40, story: "b", kind: "append", value: " Two." },
+    { at: 80, story: "b", kind: "append", value: " Three." }
   ]);
   replay.run(script, 1);
-  callbacks.shift()();
-  replay.stop();
-  callbacks.shift()();
+  assert.equal(desk.get("b").revision, 1);
+  clock.tick();
+  assert.equal(desk.selected, "b");
+  assert.equal(desk.get("b").revision, 2);
+  assert.ok(desk.get("b").blocks[1].text.endsWith(" One."));
+  clock.tick();
+  assert.equal(desk.get("b").revision, 2);
+  clock.advance(120);
+  clock.tick();
+  assert.equal(desk.get("b").revision, 3);
+  clock.tick();
+  assert.equal(desk.get("b").revision, 4);
+  assert.ok(desk.get("b").blocks[1].text.endsWith(" Three."));
+  assert.equal(reports.at(-1).state, "finish");
+  assert.equal(driver.queue.size, 0);
+  driver.dispose();
+});
+
+test("Replay hands the end-of-group revision to layout", () => {
+  const desk = new EditDesk([story(), story("b")]);
+  const clock = new ManualClock();
+  const driver = new FrameDriver(clock);
+  const preview = new PreviewCoordinator(desk, driver, meter());
+  preview.start();
+  clock.drain();
+  const replay = new EditReplay(driver, desk, () => {});
+  const script = makeScript("Grouped", "edits", [
+    { at: 0, story: "b", kind: "select" },
+    { at: 0, story: "b", kind: "append", value: " One." },
+    { at: 0, story: "b", kind: "append", value: " Two." },
+    { at: 50, story: "b", kind: "append", value: " Three." }
+  ]);
+  replay.run(script, 1);
+  clock.tick();
+  assert.equal(desk.get("b").revision, 3);
+  assert.equal(preview.get("b").target, 3);
+  const queued = driver.queue.snapshot().find(item => item.owner === "b");
+  assert.equal(queued.lane, "input");
+  clock.drain();
+  assert.equal(desk.get("b").revision, 4);
+  assert.equal(preview.get("b").edition.revision, 4);
+  preview.close();
+  driver.dispose();
+});
+
+test("Stopping replay withdraws pending groups and keeps scheduled proofs", () => {
+  const desk = new EditDesk([story()]);
+  const clock = new ManualClock();
+  const driver = new FrameDriver(clock);
+  const preview = new PreviewCoordinator(desk, driver, meter());
+  preview.start();
+  clock.drain();
+  const reports = [];
+  const replay = new EditReplay(driver, desk, event => reports.push(event));
+  const script = makeScript("Sequence", "edits", [
+    { at: 0, story: "a", kind: "append", value: " First." },
+    { at: 40, story: "a", kind: "append", value: " Second." },
+    { at: 80, story: "a", kind: "append", value: " Third." }
+  ]);
+  replay.run(script, 1);
+  clock.tick();
   assert.equal(desk.get().revision, 2);
+  assert.equal(replay.stop(), true);
   assert.equal(reports.at(-1).state, "stop");
+  assert.ok(driver.queue.snapshot().every(item => item.owner !== "replay"));
+  clock.drain();
+  assert.equal(desk.get().revision, 2);
+  assert.equal(preview.get().edition.revision, 2);
+  assert.equal(driver.queue.size, 0);
+  preview.close();
+  driver.dispose();
+});
+
+test("A replaced replay cannot apply its remaining groups", () => {
+  const desk = new EditDesk([story()]);
+  const clock = new ManualClock();
+  const driver = new FrameDriver(clock);
+  const reports = [];
+  const replay = new EditReplay(driver, desk, event => reports.push(event));
+  const first = makeScript("First", "edits", [
+    { at: 0, story: "a", kind: "append", value: " One." },
+    { at: 40, story: "a", kind: "append", value: " Two." }
+  ]);
+  const second = makeScript("Second", "edits", [
+    { at: 0, story: "a", kind: "append", value: " Three." }
+  ]);
+  replay.run(first, 1);
+  clock.tick();
+  assert.equal(desk.get().revision, 2);
+  replay.run(second, 1);
+  assert.ok(reports.some(event => event.state === "stop" && event.reason === "replaced"));
+  clock.drain();
+  assert.equal(desk.get().revision, 3);
+  assert.ok(desk.get().blocks[1].text.endsWith(" Three."));
+  assert.ok(!desk.get().blocks[1].text.includes(" Two."));
+  assert.equal(reports.at(-1).state, "finish");
+  driver.dispose();
+});
+
+test("A failing replay command reports an error and ends the run", () => {
+  const desk = new EditDesk([story()]);
+  const clock = new ManualClock();
+  const driver = new FrameDriver(clock);
+  const reports = [];
+  const replay = new EditReplay(driver, desk, event => reports.push(event));
+  const script = makeScript("Broken", "edits", [
+    { at: 0, story: "missing", kind: "append", value: " One." },
+    { at: 40, story: "a", kind: "append", value: " Two." }
+  ]);
+  replay.run(script, 1);
+  clock.tick();
+  assert.equal(reports.at(-1).state, "error");
+  assert.equal(desk.get().revision, 1);
+  clock.drain();
+  assert.equal(desk.get().revision, 1);
+  assert.equal(driver.queue.size, 0);
+  driver.dispose();
 });

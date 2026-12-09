@@ -56,9 +56,19 @@ export function applyReplayCommand(desk, step) {
   }
 }
 
+function groupSteps(steps) {
+  const groups = [];
+  for (const step of steps) {
+    const last = groups[groups.length - 1];
+    if (last && last.at === step.at) last.steps.push(step);
+    else groups.push({ at: step.at, steps: [step] });
+  }
+  return groups;
+}
+
 export class EditReplay {
-  constructor(clock, desk, report) {
-    this.clock = clock;
+  constructor(driver, desk, report) {
+    this.driver = driver;
     this.desk = desk;
     this.report = report;
     this.active = null;
@@ -68,46 +78,50 @@ export class EditReplay {
   run(script, rate) {
     if (!Number.isFinite(rate) || rate < 0.25 || rate > 4) throw new RangeError("Invalid replay speed");
     this.stop("replaced");
+    const id = ++this.runId;
     const run = {
-      id: ++this.runId,
+      id,
       script,
       rate,
-      started: this.clock.now(),
+      groups: groupSteps(script.steps),
+      started: this.driver.clock.now(),
       position: 0,
-      token: null
+      applied: 0,
+      owner: "replay-" + id
     };
     this.active = run;
+    this.driver.submit({
+      owner: run.owner,
+      label: "replay",
+      lane: "input",
+      kind: "replay",
+      fail: error => {
+        if (this.active !== run) return;
+        this.active = null;
+        this.describe("error", run, { error: String(error.message ?? error) });
+      },
+      step: () => this.pump(run)
+    });
     this.describe("start", run);
-    this.arm(run);
     return run.id;
   }
 
-  arm(run) {
-    if (this.active !== run) return;
-    const step = run.script.steps[run.position];
-    if (!step) {
-      this.active = null;
-      this.describe("finish", run);
-      return;
-    }
-    const target = run.started + step.at / run.rate;
-    run.token = this.clock.wait(() => this.advance(run, step, target), Math.max(0, target - this.clock.now()));
-  }
-
-  advance(run, step, target) {
-    if (this.active !== run) return;
-    run.token = null;
-    let revision;
-    try {
-      revision = applyReplayCommand(this.desk, step).revision;
-    } catch (error) {
-      this.active = null;
-      this.describe("error", run, { error: String(error.message ?? error) });
-      return;
+  pump(run) {
+    if (this.active !== run) return true;
+    const group = run.groups[run.position];
+    const now = this.driver.clock.now();
+    const target = run.started + group.at / run.rate;
+    if (now < target) return false;
+    for (const step of group.steps) {
+      const revision = applyReplayCommand(this.desk, step).revision;
+      run.applied++;
+      this.describe("step", run, { story: step.story, revision, lag: now - target });
     }
     run.position++;
-    this.describe("step", run, { story: step.story, revision, lag: this.clock.now() - target });
-    this.arm(run);
+    if (run.position < run.groups.length) return false;
+    this.active = null;
+    this.describe("finish", run);
+    return true;
   }
 
   describe(state, run, extra = {}) {
@@ -115,8 +129,8 @@ export class EditReplay {
       state,
       id: run.id,
       title: run.script.title,
-      at: this.clock.now(),
-      position: run.position,
+      at: this.driver.clock.now(),
+      position: run.applied,
       length: run.script.steps.length,
       ...extra
     });
@@ -126,7 +140,7 @@ export class EditReplay {
     const run = this.active;
     if (!run) return false;
     this.active = null;
-    if (run.token !== null) this.clock.cancel(run.token);
+    this.driver.cancelOwner(run.owner);
     this.describe("stop", run, { reason });
     return true;
   }
